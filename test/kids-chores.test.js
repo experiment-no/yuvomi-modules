@@ -1133,6 +1133,77 @@ test('a stuck outbox item is not flushed twice after Homey already got it', asyn
   }
 });
 
+test('a Homey timeout does not resend the same outbox row on the next admin poll', async () => {
+  const notes = [];
+  const writes = [];
+  const sent = [];
+  let who = { id: 1, role: 'admin', name: 'Ada' };
+  const api = fakeNotes(notes, writes, () => who);
+  const storage = memoryStorage();
+  const previousStorage = globalThis.localStorage;
+  const previousFetch = globalThis.fetch;
+  globalThis.localStorage = storage;
+  globalThis.fetch = async () => { throw new TypeError('network'); };
+  const payload = { event: 'ella_checkin', state: 'yes', done: true, points: 5 };
+  const clientFor = (relay) => createClient({
+    loadApi: async () => ({ api }),
+    now: () => FRIDAY,
+    relay,
+  });
+  try {
+    const admin = clientFor(async () => false);
+    const generic = await admin.createChore({
+      title: 'Tømme sekken',
+      points: 5,
+      days: [5],
+      assigneeIds: [],
+      webhookUrl: HOMEY,
+    });
+
+    who = { id: 2, role: 'member', name: 'Bea' };
+    await clientFor(async () => false).complete(generic.chore.id);
+    const childLog = notes.find((note) => String(note.created_by) === '2');
+    const stored = JSON.parse(childLog.content.split('\n').slice(2).join('\n'));
+    assert.equal(stored.pending.length, 1);
+    const stuckId = stored.pending[0].id;
+
+    who = { id: 1, role: 'admin', name: 'Ada' };
+    const originalPut = api.put.bind(api);
+    api.put = async (path, body, opts) => {
+      const noteId = String(path).split('/').pop();
+      const note = notes.find((entry) => String(entry.id) === noteId);
+      if (note && String(note.created_by) !== '1') {
+        throw Object.assign(new Error('not owner'), { status: 403 });
+      }
+      return originalPut(path, body, opts);
+    };
+
+    let attempt = 0;
+    const flusher = clientFor(async (url, body) => {
+      attempt += 1;
+      sent.push({ url, payload: body });
+      // Homey accepted the POST, then the channel test timed out.
+      return false;
+    });
+    await flusher.today();
+    assert.equal(attempt, 1);
+    assert.deepEqual(sent, [{ url: HOMEY, payload }]);
+
+    childLog.content = `${childLog.content.split('\n').slice(0, 2).join('\n')}\n${JSON.stringify({
+      ...stored,
+      pending: [{ id: stuckId, url: HOMEY, payload }],
+    })}`;
+    storage.removeItem('kids-chores.webhook-delivered.v1');
+    await flusher.today();
+    await flusher.today();
+    assert.equal(attempt, 1);
+    assert.equal(sent.length, 1);
+  } finally {
+    globalThis.localStorage = previousStorage;
+    globalThis.fetch = previousFetch;
+  }
+});
+
 test('an administrator check-off sends Homey once when the Kids Chores relay answers', async () => {
   const notes = [];
   const writes = [];

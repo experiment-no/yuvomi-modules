@@ -6,15 +6,21 @@
  * from the service is shown.
  */
 
-import { HouseholdError, actorFromMe, deliveryPrint, runHousehold } from './household.js';
+import {
+  HouseholdError,
+  actorFromMe,
+  deliveryPrint,
+  markDeliveredLocally,
+  runHousehold,
+  wasDeliveredLocally,
+} from './household.js';
 import { PREFIX, commit, handle, openDocument, project } from './logic.js';
 import { postWebhook } from './webhook.js';
 
 const STORAGE_KEY = 'kids-chores.state.v1';
-const DELIVERED_KEY = 'kids-chores.webhook-delivered.v1';
 const CSRF_HEADER = 'X-Kids-Chores-CSRF';
-const DELIVERED_TTL_MS = 2 * 60 * 1000;
-const DELIVERED_MAX = 40;
+
+export { markDeliveredLocally, wasDeliveredLocally };
 
 const ABSENT_STATUS = new Set([404, 502, 503]);
 
@@ -78,54 +84,6 @@ async function memberRelay(url, payload, loadApi) {
     if (err?.name === 'AbortError') throw err;
     return null;
   }
-}
-
-function readDeliveredLedger() {
-  try {
-    const raw = localStorage.getItem(DELIVERED_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeDeliveredLedger(ledger) {
-  try {
-    localStorage.setItem(DELIVERED_KEY, JSON.stringify(ledger));
-  } catch {
-    /* private mode still leaves the in-memory path */
-  }
-}
-
-function pruneDeliveredLedger(ledger, now = Date.now()) {
-  const keep = {};
-  for (const [print, at] of Object.entries(ledger)) {
-    const stamp = Number(at);
-    if (!Number.isFinite(stamp)) continue;
-    if (now - stamp > DELIVERED_TTL_MS) continue;
-    if (typeof print !== 'string' || !print || print.length > 2200) continue;
-    keep[print] = stamp;
-  }
-  const entries = Object.entries(keep).sort((a, b) => a[1] - b[1]);
-  return Object.fromEntries(entries.slice(-DELIVERED_MAX));
-}
-
-/** True when this browser already posted the same Homey JSON recently. */
-export function wasDeliveredLocally(url, payload, now = Date.now()) {
-  const print = deliveryPrint(url, payload);
-  if (!print) return false;
-  const ledger = pruneDeliveredLedger(readDeliveredLedger(), now);
-  return Number.isFinite(Number(ledger[print]));
-}
-
-export function markDeliveredLocally(url, payload, now = Date.now()) {
-  const print = deliveryPrint(url, payload);
-  if (!print) return;
-  const ledger = pruneDeliveredLedger(readDeliveredLedger(), now);
-  ledger[print] = now;
-  writeDeliveredLedger(pruneDeliveredLedger(ledger, now));
 }
 
 /**
@@ -193,30 +151,44 @@ export function createClient(options = {}) {
     : (url, payload) => memberRelay(url, payload, loadApi);
   let csrfToken = '';
   let seeded = false;
+  /** Prevents overlapping admin polls from starting the same Homey POST twice. */
+  const inFlight = new Set();
+
+  async function leaveOnce(url, payload, signal, onMiss) {
+    const print = deliveryPrint(url, payload);
+    if (wasDeliveredLocally(url, payload)) return { status: 204, body: '' };
+    if (print && inFlight.has(print)) return { status: 204, body: '' };
+    if (print) inFlight.add(print);
+    try {
+      try {
+        const sent = await postWebhook(url, payload, signal);
+        markDeliveredLocally(url, payload);
+        return sent;
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err;
+        try {
+          const sent = await memberSend(url, payload);
+          if (sent) {
+            markDeliveredLocally(url, payload);
+            return sent;
+          }
+        } catch (relayError) {
+          if (relayError?.name === 'AbortError') throw relayError;
+        }
+        if (await relay(url, payload)) {
+          // Channel test can time out after Homey already accepted the POST.
+          markDeliveredLocally(url, payload);
+          return { status: 204, body: '' };
+        }
+        return onMiss(err);
+      }
+    } finally {
+      if (print) inFlight.delete(print);
+    }
+  }
 
   async function deliverWebhook(url, payload, signal) {
-    if (wasDeliveredLocally(url, payload)) return { status: 204, body: '' };
-    try {
-      const sent = await postWebhook(url, payload, signal);
-      markDeliveredLocally(url, payload);
-      return sent;
-    } catch (err) {
-      if (err?.name === 'AbortError') throw err;
-      try {
-        const sent = await memberSend(url, payload);
-        if (sent) {
-          markDeliveredLocally(url, payload);
-          return sent;
-        }
-      } catch (relayError) {
-        if (relayError?.name === 'AbortError') throw relayError;
-      }
-      if (await relayWebhook(url, payload)) {
-        markDeliveredLocally(url, payload);
-        return { status: 204, body: '' };
-      }
-      throw err;
-    }
+    return leaveOnce(url, payload, signal, (err) => { throw err; });
   }
 
   /**
@@ -227,28 +199,7 @@ export function createClient(options = {}) {
    * a click is retried or an outbox item is flushed after a live send.
    */
   async function sendForHousehold(url, payload, signal) {
-    if (wasDeliveredLocally(url, payload)) return { status: 204, body: '' };
-    try {
-      const sent = await postWebhook(url, payload, signal);
-      markDeliveredLocally(url, payload);
-      return sent;
-    } catch (err) {
-      if (err?.name === 'AbortError') throw err;
-      try {
-        const sent = await memberSend(url, payload);
-        if (sent) {
-          markDeliveredLocally(url, payload);
-          return sent;
-        }
-      } catch (relayError) {
-        if (relayError?.name === 'AbortError') throw relayError;
-      }
-      if (await relay(url, payload)) {
-        markDeliveredLocally(url, payload);
-        return { status: 204, body: '' };
-      }
-      return null;
-    }
+    return leaveOnce(url, payload, signal, () => null);
   }
 
   async function localRequest(method, path, body, signal) {

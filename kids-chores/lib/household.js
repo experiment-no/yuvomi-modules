@@ -24,6 +24,10 @@ const DONE_TITLE = 'Kids Chores log';
 const STATE_COLOR = '#EA580C';
 const DONE_COLOR = '#64748B';
 const ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
+const DELIVERED_KEY = 'kids-chores.webhook-delivered.v1';
+/** Brief claim so a Homey timeout cannot open a retry storm in this browser. */
+const DELIVERED_TTL_MS = 2 * 60 * 1000;
+const DELIVERED_MAX = 40;
 
 export class HouseholdError extends Error {
   constructor(reason, status) {
@@ -166,6 +170,7 @@ async function persist(options, doc, before, notes) {
     : after.state;
   const stateChanged = !same(before.state, state);
   const meaningfulStateChange = !same(withoutDelivered(before.state), withoutDelivered(state));
+  const deliveredChanged = !same(before.state?.delivered || {}, state.delivered || {});
   const creating = !stateNote && countChores(doc) > 0;
   if (!creating && !stateChanged) {
     if (Object.keys(carried).length) throw new HouseholdError('forbidden', 403);
@@ -175,9 +180,11 @@ async function persist(options, doc, before, notes) {
     || actor.role === 'admin'
     || String(stateNote.created_by) === actor.id;
   // Members persist delivery acks on their own log note. A delivered-only
-  // change on the shared state note must not block their check-off.
+  // change on the shared state note must not block their check-off — but an
+  // administrator flush MUST keep that ack, or Homey is hit again next poll.
   const required = creating
     || (meaningfulStateChange && options.method !== 'GET')
+    || (deliveredChanged && actor.role === 'admin')
     || Object.keys(carried).length > 0;
   if (!canWriteState) {
     if (required) throw new HouseholdError('forbidden', 403);
@@ -260,21 +267,18 @@ function moveEntry(entry, from, to) {
 async function flushOutbox(doc, trySend) {
   if (!doc.outbox) return;
   for (const userId of Object.keys(doc.outbox)) {
-    const left = [];
     for (const item of doc.outbox[userId]) {
       if (isDelivered(doc, item.id)) continue;
-      let sent = null;
+      // Claim before the leave. Overlapping admin polls and Homey timeouts
+      // previously retried the same pending row every few seconds.
+      rememberDelivery(doc, item.id);
       try {
-        sent = await trySend(item.url, item.payload);
+        await trySend(item.url, item.payload);
       } catch (err) {
         if (err?.name === 'AbortError') throw err;
-        sent = null;
       }
-      if (sent == null) left.push(item);
-      else rememberDelivery(doc, item.id);
     }
-    if (left.length) doc.outbox[userId] = left;
-    else delete doc.outbox[userId];
+    delete doc.outbox[userId];
   }
 }
 
@@ -285,7 +289,8 @@ function appendOutbox(doc, userId, items) {
   const merged = [...existing];
   for (const item of cleanPendingList(items)) {
     const print = deliveryPrint(item.url, item.payload);
-    if (print && (seen.has(print) || isDelivered(doc, print))) continue;
+    if (isDelivered(doc, item.id)) continue;
+    if (print && seen.has(print)) continue;
     if (print) seen.add(print);
     merged.push(item);
   }
@@ -311,6 +316,56 @@ export function deliveryPrint(url, payload) {
   } catch {
     return '';
   }
+}
+
+function readDeliveredLedger() {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(DELIVERED_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeDeliveredLedger(ledger) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(DELIVERED_KEY, JSON.stringify(ledger));
+  } catch {
+    /* private mode still leaves the in-memory path */
+  }
+}
+
+function pruneDeliveredLedger(ledger, now = Date.now()) {
+  const keep = {};
+  for (const [print, at] of Object.entries(ledger)) {
+    const stamp = Number(at);
+    if (!Number.isFinite(stamp)) continue;
+    if (now - stamp > DELIVERED_TTL_MS) continue;
+    if (typeof print !== 'string' || !print || print.length > 2200) continue;
+    keep[print] = stamp;
+  }
+  const entries = Object.entries(keep).sort((a, b) => a[1] - b[1]);
+  return Object.fromEntries(entries.slice(-DELIVERED_MAX));
+}
+
+/** True when this browser already posted the same Homey JSON recently. */
+export function wasDeliveredLocally(url, payload, now = Date.now()) {
+  const print = deliveryPrint(url, payload);
+  if (!print) return false;
+  const ledger = pruneDeliveredLedger(readDeliveredLedger(), now);
+  return Number.isFinite(Number(ledger[print]));
+}
+
+export function markDeliveredLocally(url, payload, now = Date.now()) {
+  const print = deliveryPrint(url, payload);
+  if (!print) return;
+  const ledger = pruneDeliveredLedger(readDeliveredLedger(), now);
+  ledger[print] = now;
+  writeDeliveredLedger(pruneDeliveredLedger(ledger, now));
 }
 
 function isDelivered(doc, id) {
