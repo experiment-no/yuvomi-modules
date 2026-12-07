@@ -9,7 +9,7 @@ import { t } from '/i18n.js';
 const NS = 'http://www.w3.org/2000/svg';
 
 /** Bump with module.json version so overview reloads pick up CSS after a zip update. */
-export const STYLE_VERSION = '1.0.23';
+export const STYLE_VERSION = '1.0.24';
 export const STYLE_HREF = `/api/v1/modules/assets/kids-chores/style.css?v=${STYLE_VERSION}`;
 
 export function key(name) {
@@ -325,13 +325,20 @@ export function boardSignature(data) {
 export function watchAdmin(container, token, role, signal, load) {
   clearInterval(container._kcPoll);
   if (role !== 'admin') return;
+  let busy = false;
   const timer = setInterval(() => {
     if (container._kcToken !== token || signal?.aborted) {
       clearInterval(timer);
       return;
     }
-    void load();
-  }, 4000);
+    // Do not stack polls while a Homey leave is still in flight.
+    if (busy) return;
+    busy = true;
+    Promise.resolve()
+      .then(() => load())
+      .catch(() => {})
+      .finally(() => { busy = false; });
+  }, 8000);
   container._kcPoll = timer;
   signal?.addEventListener?.('abort', () => {
     if (container._kcPoll === timer) clearInterval(timer);
